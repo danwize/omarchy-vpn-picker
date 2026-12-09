@@ -783,12 +783,14 @@ test_install_replaces_plugin_link() {
   setup install_replaces_link
   "$ROOT/install.sh" --plugin </dev/null >/dev/null
   [[ -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "plugin link missing"
-  local before
+  local before mode_before
   before=$(cksum <"$ROOT/bin/omarchy-vpn-picker")
+  # Compare with the checkout's own mode: git applies the umask (755 or 775).
+  mode_before=$(stat -c %a "$ROOT/bin/omarchy-vpn-picker")
   "$ROOT/install.sh" </dev/null >/dev/null
   [[ -f $HOME/.local/bin/omarchy-vpn-picker && ! -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "plain install replaces the link"
   assert_eq "$(cksum <"$ROOT/bin/omarchy-vpn-picker")" "$before" "plugin copy not written through the link"
-  assert_eq "$(stat -c %a "$ROOT/bin/omarchy-vpn-picker")" "755" "plugin copy mode unchanged"
+  assert_eq "$(stat -c %a "$ROOT/bin/omarchy-vpn-picker")" "$mode_before" "plugin copy mode unchanged"
   teardown
 }
 
