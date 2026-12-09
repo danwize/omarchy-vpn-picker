@@ -46,6 +46,7 @@ setup() {
   export VPN_PICKER_PROC_DIR="$T/proc"
   export STUB_LOG="$T/log"
   export VPN_PICKER_STATE_FILE="$T/state"
+  export VPN_PICKER_RUN_DIR="$T/run"
   unset VPN_PICKER_CONFIG_DIR VPN_PICKER_VPN_DIR VPN_PICKER_MENU VPN_PICKER_TERMINAL SUDO_NOPASSWD
   mkdir -p "$HOME/vpn" "$XDG_CONFIG_HOME/vpn-picker/profiles" "$T/bin" "$T/proc"
   : >"$STUB_LOG"
@@ -54,6 +55,11 @@ setup() {
 }
 
 teardown() {
+  # Stop any stub OpenVPN daemon a terminal connect left running.
+  local f pid
+  for f in "$T"/run/*.pid; do
+    [[ -s $f ]] && pid=$(<"$f") && kill "$pid" 2>/dev/null
+  done
   # Some tests point PATH into $T; leave it pointing at the system.
   export PATH="/usr/bin:/bin"
   rm -rf "$T"
@@ -86,8 +92,32 @@ exec "$@"'
   # openvpn: record argv and whatever arrives on stdin when told to read it.
   # OPENVPN_UP=1 prints the "tunnel is up" line and records whether the
   # state file was touched by then.
+  # With --daemon it logs to --log-append, leaves a background "daemon"
+  # whose pid goes to --writepid, and exits 0 (OPENVPN_EXIT fails it before
+  # that). OPENVPN_DAEMON says what the daemon does: up (default) logs the
+  # "tunnel is up" line, fail logs an auth failure and exits, hang never
+  # comes up. A daemon that is running stops on SIGTERM.
   stub openvpn 'printf "openvpn argv:" >>"$STUB_LOG"; printf " [%s]" "$@" >>"$STUB_LOG"; echo >>"$STUB_LOG"
 prev=""; for a in "$@"; do if [[ $prev == --auth-user-pass ]]; then printf "authfile:%s\n" "$(cat "$a")" >>"$STUB_LOG"; fi; prev=$a; done
+daemon=0; logf=""; pidf=""; prev=""
+for a in "$@"; do case $prev in --log-append) logf=$a ;; --writepid) pidf=$a ;; esac; [[ $a == --daemon ]] && daemon=1; prev=$a; done
+if ((daemon)); then
+  echo "openvpn starting" >>"$logf"
+  if [[ ${OPENVPN_EXIT:-0} != 0 ]]; then echo "Options error: stub failure" >>"$logf"; exit "$OPENVPN_EXIT"; fi
+  (
+    # Named like OpenVPN, so pgrep-style lookups and disconnect accept it.
+    printf openvpn >"/proc/$BASHPID/comm"
+    trap "echo \"SIGTERM received, process exiting\" >>\"\$logf\"; exit 0" TERM
+    sleep 0.2
+    case ${OPENVPN_DAEMON:-up} in
+      up) echo "2026-01-01 Initialization Sequence Completed" >>"$logf" ;;
+      fail) printf "%s\n" "AUTH: Received control message: AUTH_FAILED" "SIGTERM[soft,auth-failure] received, process exiting" >>"$logf"; exit 0 ;;
+    esac
+    for ((i = 0; i < 600; i++)); do sleep 0.1; done
+  ) </dev/null >/dev/null 2>&1 &
+  echo "$!" >"$pidf"
+  exit 0
+fi
 if [[ ${OPENVPN_WAIT_INT:-} == 1 ]]; then
   trap '"'"'echo "SIGINT received, process exiting"; echo "openvpn got INT" >>"$STUB_LOG"; exit 0'"'"' INT
   : >"$STUB_LOG.running"
@@ -398,6 +428,76 @@ test_ctrl_c_during_openvpn() {
   assert_contains "$(cat "$out")" "process exiting" "OpenVPN shutdown log still shown"
   [[ -s $VPN_PICKER_STATE_FILE ]] && ok || bad "state file touched after Ctrl+C"
   assert_contains "$(log)" "notify:" "notification sent after Ctrl+C"
+  teardown
+}
+
+test_terminal_connect_closes_when_up() {
+  setup terminal_up
+  # The real /proc, so the stub daemon can be found and stopped like OpenVPN.
+  export VPN_PICKER_PROC_DIR=/proc
+  : >"$HOME/vpn/example.ovpn"
+  printf 'NAME="Example VPN"\nCONFIG=example.ovpn\nUSERNAME=jdoe\nOTP_OP="op://Private/Example VPN/one-time password?attrtype=otp"\n' \
+    >"$XDG_CONFIG_HOME/vpn-picker/profiles/example.conf"
+  local out rc=0
+  out=$(picker __terminal-connect profile:example </dev/null 2>&1) || rc=$?
+  assert_eq "$rc" 0 "terminal connect exit"
+  local l
+  l=$(log)
+  assert_contains "$l" "[--daemon] [--log-append] [$T/run/example-vpn.log] [--writepid] [$T/run/example-vpn.pid] [--auth-user-pass] [/dev/stdin]" "OpenVPN runs as a daemon"
+  assert_contains "$l" "authfile:jdoe"$'\n'"123456" "credentials still delivered on stdin"
+  assert_not_contains "$(grep '^openvpn argv' "$STUB_LOG")" "123456" "OTP not on command line"
+  assert_contains "$out" "Initialization Sequence Completed" "OpenVPN log shown in the window"
+  assert_contains "$l" "notify:VPN Picker Connected: Example VPN" "connected, not disconnected, is reported"
+  [[ -s $VPN_PICKER_STATE_FILE ]] && ok || bad "state file touched when the tunnel comes up"
+  local pid
+  pid=$(cat "$T/run/example-vpn.pid")
+  kill -0 "$pid" 2>/dev/null && ok || bad "tunnel keeps running after the window closes"
+  assert_eq "$(PGREP_PIDS=$pid picker status)" "Connected: Example VPN" "detached tunnel shows as connected"
+  rm -f "$VPN_PICKER_STATE_FILE"
+  picker disconnect "pid:$pid" >/dev/null 2>&1
+  assert_eq "$?" 0 "detached tunnel disconnects"
+  ! kill -0 "$pid" 2>/dev/null && ok || bad "detached tunnel stopped by disconnect"
+  assert_contains "$(cat "$T/run/example-vpn.log")" "process exiting" "OpenVPN got SIGTERM"
+  [[ -s $VPN_PICKER_STATE_FILE ]] && ok || bad "state file touched after disconnect"
+  teardown
+}
+
+test_terminal_connect_failure_keeps_window() {
+  setup terminal_fail
+  export VPN_PICKER_PROC_DIR=/proc
+  : >"$HOME/vpn/plain.ovpn"
+  local out rc=0
+  out=$(OPENVPN_DAEMON=fail picker __terminal-connect ovpn:plain.ovpn </dev/null 2>&1) || rc=$?
+  assert_eq "$rc" 1 "auth failure after detaching fails"
+  assert_contains "$out" "AUTH_FAILED" "OpenVPN's error shown"
+  assert_contains "$(log)" "notify:VPN Picker OpenVPN exited (1): plain.ovpn" "failure reported"
+  : >"$STUB_LOG"
+  rc=0
+  out=$(OPENVPN_EXIT=3 picker __terminal-connect ovpn:plain.ovpn </dev/null 2>&1) || rc=$?
+  assert_eq "$rc" 3 "OpenVPN failing before it detaches passes its status through"
+  assert_contains "$out" "Options error: stub failure" "log shown when OpenVPN fails to start"
+  teardown
+}
+
+test_terminal_connect_ctrl_c_stops_tunnel() {
+  setup terminal_ctrl_c
+  export VPN_PICKER_PROC_DIR=/proc
+  : >"$HOME/vpn/plain.ovpn"
+  local out="$T/out" pid rc=0 dpid=""
+  set -m
+  OPENVPN_DAEMON=hang "$PICKER" __terminal-connect ovpn:plain.ovpn </dev/null >"$out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 50); do
+    [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
+    sleep 0.1
+  done
+  sleep 0.5
+  kill -INT -- "-$pid"
+  wait "$pid" || rc=$?
+  assert_eq "$rc" 1 "Ctrl+C before the tunnel is up fails the connect"
+  [[ -n $dpid ]] && ! kill -0 "$dpid" 2>/dev/null && ok || bad "a tunnel still starting is stopped on Ctrl+C"
+  assert_contains "$(cat "$out")" "Stopping OpenVPN" "stopping explained"
   teardown
 }
 
