@@ -501,6 +501,32 @@ test_terminal_connect_ctrl_c_stops_tunnel() {
   teardown
 }
 
+test_terminal_connect_window_closed_stops_tunnel() {
+  setup terminal_hup
+  export VPN_PICKER_PROC_DIR=/proc
+  : >"$HOME/vpn/plain.ovpn"
+  local sig
+  for sig in HUP TERM; do
+    : >"$STUB_LOG"
+    local out="$T/out" pid rc=0 dpid=""
+    set -m
+    OPENVPN_DAEMON=hang "$PICKER" __terminal-connect ovpn:plain.ovpn </dev/null >"$out" 2>&1 &
+    pid=$!
+    set +m
+    for _ in $(seq 50); do
+      [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
+      sleep 0.1
+    done
+    sleep 0.5
+    kill "-$sig" -- "-$pid"
+    wait "$pid" || rc=$?
+    assert_eq "$rc" 1 "window closed ($sig) before the tunnel is up fails the connect"
+    [[ -n $dpid ]] && ! kill -0 "$dpid" 2>/dev/null && ok || bad "a tunnel still starting is stopped on $sig"
+    assert_not_contains "$(cat "$out")" "Press Enter" "no prompt after $sig"
+  done
+  teardown
+}
+
 test_no_credentials_for_plain_ovpn() {
   setup plain_ovpn
   : >"$HOME/vpn/plain.ovpn"

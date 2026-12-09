@@ -35,6 +35,9 @@ VP_MENU_BACKEND=""
 VP_OPENVPN_STARTED=0
 VP_OPENVPN_DETACHED=0
 VP_CONNECT_ERROR=""
+# Set when the connect terminal was closed (SIGHUP/SIGTERM) before the tunnel
+# came up, so nobody is left to answer a prompt.
+VP_HANGUP=0
 # Set in the terminal window the menu opens: OpenVPN then runs as a daemon
 # and the window closes once the tunnel is up.
 VP_DETACH=0
@@ -642,11 +645,16 @@ vp_run_openvpn() {
 
 # Show the log of a daemonized OpenVPN until the tunnel is up (status 0) or
 # OpenVPN stops first (status 1). A tunnel still starting when the wait is
-# interrupted (Ctrl+C) is stopped rather than left running unseen.
+# interrupted (Ctrl+C, or the window closing: SIGHUP/SIGTERM) is stopped
+# rather than left running unseen; the window closing sets VP_HANGUP=1.
 #   vp_follow_openvpn <log> <pidfile>
 vp_follow_openvpn() {
-  local log=$1 pidfile=$2 pid="" i
-  # The daemon writes its pid just after it detaches.
+  local log=$1 pidfile=$2 pid="" i status=1 tail_pid="" signal=""
+  trap 'signal=INT' INT
+  trap 'signal=HUP' HUP
+  trap 'signal=TERM' TERM
+  # The daemon writes its pid just after it detaches. Keep polling after an
+  # interrupt, so the daemon can still be found and stopped.
   for ((i = 0; i < 50; i++)); do
     [[ -s $pidfile ]] && pid=$(<"$pidfile")
     [[ $pid =~ ^[0-9]+$ ]] && break
@@ -654,18 +662,31 @@ vp_follow_openvpn() {
     sleep 0.1
   done
   if [[ -z $pid ]]; then
+    trap - INT HUP TERM
+    [[ $signal == HUP || $signal == TERM ]] && VP_HANGUP=1
     cat -- "$log" 2>/dev/null
     vp_warn "OpenVPN did not report its process id"
     return 1
   fi
-  # tail stops when OpenVPN exits (--pid), or when the watcher stops reading.
-  if (vp_watch_openvpn until-up) < <(exec tail -n +1 -f --pid="$pid" -- "$log" 2>/dev/null); then
+  if [[ -z $signal ]]; then
+    # tail stops when OpenVPN exits (--pid), or when the watcher stops reading.
+    local fd
+    exec {fd}< <(exec tail -n +1 -f --pid="$pid" -- "$log" 2>/dev/null)
+    tail_pid=${!:-}
+    (vp_watch_openvpn until-up) <&"$fd"
+    status=$?
+    exec {fd}<&-
+    [[ -n $tail_pid ]] && kill "$tail_pid" 2>/dev/null
+  fi
+  trap - INT HUP TERM
+  if ((status == 0)); then
     VP_OPENVPN_DETACHED=1
     return 0
   fi
+  [[ $signal == HUP || $signal == TERM ]] && VP_HANGUP=1
   if [[ -e $VP_PROC_DIR/$pid ]]; then
-    printf 'Stopping OpenVPN...\n'
-    vp_cmd_disconnect "pid:$pid" >/dev/null || true
+    printf 'Stopping OpenVPN...\n' 2>/dev/null
+    vp_cmd_disconnect "pid:$pid" >/dev/null 2>&1 || true
   fi
   return 1
 }
@@ -685,13 +706,13 @@ vp_sudo_needs_password() {
 
 # Pass OpenVPN's log through to the terminal and signal the bar widget once
 # the tunnel is up. With "until-up", stop at that point (status 0), and
-# return 1 if the log ends or Ctrl+C is pressed first. Otherwise Ctrl+C is
-# left to OpenVPN, whose shutdown messages are still shown.
+# return 1 if the log ends, Ctrl+C is pressed, or the window closes first.
+# Otherwise Ctrl+C is left to OpenVPN, whose shutdown messages are still shown.
 #   vp_watch_openvpn [until-up]
 vp_watch_openvpn() {
   local until_up=${1:-} line
   if [[ -n $until_up ]]; then
-    trap 'exit 1' INT
+    trap 'exit 1' INT HUP TERM
   else
     trap '' INT
   fi
@@ -820,7 +841,7 @@ vp_cmd_terminal_connect() {
   VP_DETACH=1
   vp_cmd_connect "$@"
   local status=$?
-  if ((status != 0)); then
+  if ((status != 0 && !VP_HANGUP)); then
     read -r -p "Connection ended with status $status. Press Enter to close..." _ || true
   fi
   return "$status"
