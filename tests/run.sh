@@ -481,6 +481,17 @@ test_terminal_connect_failure_keeps_window() {
   teardown
 }
 
+# Waits until a terminal connect is showing the OpenVPN log, so its signal
+# traps are set: a signal sent before that would kill the picker outright.
+wait_following() {
+  local _
+  for _ in $(seq 100); do
+    grep -q "openvpn starting" "$1" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  bad "terminal connect never started following the OpenVPN log"
+}
+
 test_terminal_connect_ctrl_c_stops_tunnel() {
   setup terminal_ctrl_c
   export VPN_PICKER_PROC_DIR=/proc
@@ -494,7 +505,7 @@ test_terminal_connect_ctrl_c_stops_tunnel() {
     [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
     sleep 0.1
   done
-  sleep 0.5
+  wait_following "$out"
   kill -INT -- "-$pid"
   wait "$pid" || rc=$?
   assert_eq "$rc" 1 "Ctrl+C before the tunnel is up fails the connect"
@@ -519,7 +530,7 @@ terminal_connect_signal() {
     [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
     sleep 0.1
   done
-  sleep 0.5
+  wait_following "$out"
   kill "-$sig" "$pid"
   wait "$pid" || rc=$?
 }
