@@ -21,7 +21,8 @@ app-launcher entry on its own.
 ## Requirements
 
 - `openvpn` and `sudo` for `.ovpn` configs, and/or NetworkManager (`nmcli`)
-  for NM VPN connections
+  for NM VPN connections. On Arch (`pacman`), the plugin and the installer
+  offer to install `openvpn` when it is missing.
 - A menu: Omarchy's own menu (used automatically), or `walker`, `fuzzel`,
   `rofi`, or `wofi`. Without one, the picker shows a notification and exits
   with an error (`omarchy-vpn-picker doctor` reports it too).
@@ -44,14 +45,38 @@ finishes (the picker touches `$XDG_RUNTIME_DIR/omarchy-vpn-picker.changed`,
 which the widget watches), and otherwise on a timer. In the widget settings
 you can change the refresh interval or hide the icon while disconnected.
 
-To also get a "VPN Picker" entry in the app launcher, run the installer from
-the plugin folder:
+When the widget loads, it finishes the setup itself (Omarchy plugins have no
+install hook, so this runs `install.sh --plugin` from the plugin folder; it is
+safe to run on every start):
+
+- links `~/.local/bin/omarchy-vpn-picker` to the plugin's copy, so the
+  command works by name and follows `omarchy plugin update` (a copy from a
+  plain install is left alone);
+- adds the "VPN Picker" app-launcher entry;
+- creates `~/.config/vpn-picker/config` and a sample profile, never
+  overwriting a file you already have;
+- if `openvpn` is missing and `pacman` is available, opens a terminal once
+  that runs `sudo pacman -S --needed openvpn` (enter your password, or close
+  it to skip). Without `pacman`, a notification asks you to install
+  `openvpn` with your package manager.
+
+Then check the setup:
 
 ```sh
-~/.config/omarchy/plugins/io.github.danwize.vpn-picker/install.sh
+omarchy-vpn-picker doctor
 ```
 
-Remove the plugin with `omarchy plugin remove io.github.danwize.vpn-picker`.
+It reports `openvpn` as missing, with the install command, until it is
+installed. If you add the plugin without `--enable`, the setup runs when you
+enable it.
+
+To remove the plugin, first remove the command and launcher entry, then the
+plugin (your profiles and VPN configs stay):
+
+```sh
+~/.config/omarchy/plugins/io.github.danwize.vpn-picker/install.sh --uninstall
+omarchy plugin remove io.github.danwize.vpn-picker
+```
 
 ### Without the plugin system
 
@@ -67,7 +92,10 @@ The installer:
   up as "VPN Picker" in the app launcher;
 - creates `~/.config/vpn-picker/config` and a sample profile
   (`profiles/example.conf.sample`). It never overwrites a file you already
-  have, including an edited sample.
+  have, including an edited sample;
+- installs `openvpn` with `sudo pacman -S --needed openvpn` if it is
+  missing (run from a terminal; otherwise it prints that command). Without
+  `pacman`, it tells you to install `openvpn` yourself.
 
 Run `./install.sh` again to update. `./install.sh --uninstall` removes the
 script and the launcher entry and leaves your config and VPN files alone.
@@ -79,9 +107,6 @@ Add a binding to `~/.config/hypr/bindings.conf`, for example:
 ```
 bindd = SUPER ALT, V, VPN picker, exec, omarchy-vpn-picker
 ```
-
-If you only installed the plugin, use the full path
-`~/.config/omarchy/plugins/io.github.danwize.vpn-picker/bin/omarchy-vpn-picker`.
 
 ## Adding a VPN
 
@@ -254,7 +279,7 @@ omarchy plugin validate .                      # on an Omarchy machine
 ```
 
 The tests run against a temporary `HOME`, with stub `nmcli`, `openvpn`,
-`sudo`, `op`, menu, and terminal programs. `tests/ci.sh` also needs `jq`, so
+`sudo`, `pacman`, `op`, menu, and terminal programs. `tests/ci.sh` also needs `jq`, so
 the manifest and JSON checks are never skipped. Off Omarchy (for example on
 the Ubuntu Actions runner), `omarchy-plugin-validate` is missing, so that one
 check is skipped and `tests/ci.sh` says so.

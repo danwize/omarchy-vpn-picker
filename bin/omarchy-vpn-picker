@@ -1022,13 +1022,17 @@ EOF
 vp_cmd_doctor() {
   local ok=1 tool
   printf 'omarchy-vpn-picker %s\n' "$VP_VERSION"
-  printf 'config dir:  %s\n' "$VP_CONFIG_DIR"
+  printf 'config dir:  %s%s\n' "$VP_CONFIG_DIR" "$([[ -d $VP_CONFIG_DIR ]] || echo ' (missing)')"
   printf 'vpn dir:     %s%s\n' "${VP_CONF[VPN_DIR]}" "$([[ -d ${VP_CONF[VPN_DIR]} ]] || echo ' (missing)')"
   for tool in openvpn nmcli sudo; do
     if command -v "$tool" >/dev/null 2>&1; then
       printf 'ok:      %s\n' "$tool"
     else
-      printf 'missing: %s\n' "$tool"
+      if [[ $tool == openvpn ]] && command -v pacman >/dev/null 2>&1; then
+        printf 'missing: openvpn (install it: sudo pacman -S --needed openvpn)\n'
+      else
+        printf 'missing: %s\n' "$tool"
+      fi
       ok=0
     fi
   done
