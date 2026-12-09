@@ -28,6 +28,8 @@ app-launcher entry on its own.
   with an error (`omarchy-vpn-picker doctor` reports it too).
 - `xdg-terminal-exec` (Omarchy has it) or another terminal. Connecting
   happens in a terminal window so you can answer `sudo` and see OpenVPN's log.
+  The window closes by itself once an OpenVPN tunnel is up, and stays open
+  if the connection fails so you can read why.
 - Optional: the [1Password CLI](https://developer.1password.com/docs/cli/) (`op`)
 
 ## Install
@@ -263,8 +265,15 @@ Limitations:
 
 - Servers that use OpenVPN's `static-challenge` still have OpenVPN ask for the
   challenge answer in the terminal.
-- OpenVPN keeps running in its terminal window. Closing the window or
-  pressing Ctrl+C disconnects, and so does "Disconnect" in the menu.
+- From the menu, OpenVPN runs as a daemon (`--daemon`) once it has read the
+  credentials, and the terminal window closes when the tunnel is up. The
+  tunnel keeps running; use "Disconnect" in the menu to stop it. Its log is in
+  `$XDG_RUNTIME_DIR/omarchy-vpn-picker/<name>.log`. Ctrl+C in the window before
+  the tunnel is up stops the connection attempt.
+- Because OpenVPN daemonizes, a passphrase-protected private key needs
+  `askpass` in the `.ovpn` file so OpenVPN asks for it first.
+- `omarchy-vpn-picker connect` in your own terminal keeps OpenVPN in the
+  foreground instead: Ctrl+C or closing that terminal disconnects.
 - OpenVPN gets the credentials once, at connect time. If the tunnel restarts
   on its own (ping-restart, network change), the cached one-time password has
   expired and the reconnect fails; reconnect from the menu.

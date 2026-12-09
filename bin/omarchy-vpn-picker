@@ -33,7 +33,16 @@ VP_CRED_USER=""
 VP_CRED_PASS=""
 VP_MENU_BACKEND=""
 VP_OPENVPN_STARTED=0
+VP_OPENVPN_DETACHED=0
 VP_CONNECT_ERROR=""
+# Set when the connect terminal was closed (SIGHUP/SIGTERM) before the tunnel
+# came up, so nobody is left to answer a prompt.
+VP_HANGUP=0
+# Set when a tunnel that never came up could not be stopped.
+VP_OPENVPN_LEFT_RUNNING=0
+# Set in the terminal window the menu opens: OpenVPN then runs as a daemon
+# and the window closes once the tunnel is up.
+VP_DETACH=0
 
 # --- messages ----------------------------------------------------------------
 
@@ -58,6 +67,15 @@ vp_init_paths() {
   VP_STATE_FILE=${VPN_PICKER_STATE_FILE:-}
   if [[ -z $VP_STATE_FILE && -n ${XDG_RUNTIME_DIR:-} ]]; then
     VP_STATE_FILE="$XDG_RUNTIME_DIR/omarchy-vpn-picker.changed"
+  fi
+  # Holds the log and pid file of each OpenVPN tunnel started from the menu.
+  VP_RUN_DIR=${VPN_PICKER_RUN_DIR:-}
+  if [[ -z $VP_RUN_DIR ]]; then
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+      VP_RUN_DIR="$XDG_RUNTIME_DIR/omarchy-vpn-picker"
+    else
+      VP_RUN_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-vpn-picker"
+    fi
   fi
 }
 
@@ -521,8 +539,16 @@ VP_AUTH_NOCACHE_WARNING="uses auth-nocache, but the picker sends credentials onc
 
 # Connect with openvpn. VP_OPENVPN_STARTED says whether openvpn ran at all,
 # and VP_CONNECT_ERROR says why not when it did not.
+#
+# Normally OpenVPN runs in the foreground until the tunnel ends. With
+# VP_DETACH=1 it runs as a daemon instead, and this returns once the tunnel
+# is up (VP_OPENVPN_DETACHED=1), so the terminal window can close while the
+# tunnel keeps running. OpenVPN reads the credentials, and asks any question
+# of its own, before it daemonizes, so the terminal still handles those.
 vp_connect_openvpn() {
   VP_OPENVPN_STARTED=0
+  VP_OPENVPN_DETACHED=0
+  VP_OPENVPN_LEFT_RUNNING=0
   VP_CONNECT_ERROR=""
   local cfg=${PROFILE[CONFIG]}
   [[ -r $cfg ]] || {
@@ -539,6 +565,24 @@ vp_connect_openvpn() {
   local cfg_dir
   cfg_dir=$(dirname -- "$(realpath -m -- "$cfg")")
   local -a args=(--cd "$cfg_dir" --config "$cfg" "${global_extra[@]}" "${profile_extra[@]}")
+
+  local log="" pidfile=""
+  if ((VP_DETACH)); then
+    local base
+    base="$VP_RUN_DIR/$(vp_slug "${PROFILE[NAME]}")"
+    log="$base.log"
+    pidfile="$base.pid"
+    # Created here, owned by the user, so the log stays readable after root
+    # appends to it.
+    if ! (umask 077 && mkdir -p -- "$VP_RUN_DIR" && : >"$log" && : >"$pidfile") 2>/dev/null; then
+      vp_warn "cannot write to $VP_RUN_DIR"
+      VP_CONNECT_ERROR="cannot write to $VP_RUN_DIR"
+      return 1
+    fi
+    args+=(--daemon --log-append "$log" --writepid "$pidfile")
+    # OpenVPN ignores --daemon when it thinks systemd started it.
+    unset NOTIFY_SOCKET
+  fi
 
   if [[ ${PROFILE[PASSWORD_MODE]} != none ]] && vp_uses_auth_nocache; then
     vp_warn "${PROFILE[NAME]} $VP_AUTH_NOCACHE_WARNING"
@@ -563,22 +607,106 @@ vp_connect_openvpn() {
 
   VP_OPENVPN_STARTED=1
 
-  local -a st
-  if [[ ${PROFILE[PASSWORD_MODE]} == none ]]; then
-    sudo openvpn "${args[@]}" | vp_watch_openvpn
-    st=("${PIPESTATUS[@]}")
+  local status
+  if ((VP_DETACH)); then
+    # Returns once OpenVPN has daemonized (or failed to start); with --log
+    # it prints nothing itself.
+    vp_run_openvpn "${args[@]}"
+    status=$?
     vp_clear_credentials
+    if ((status == 0)); then
+      vp_follow_openvpn "$log" "$pidfile"
+      status=$?
+    else
+      cat -- "$log" 2>/dev/null
+    fi
     vp_signal_change
-    return "${st[0]}"
+    return "$status"
+  fi
+
+  vp_run_openvpn "${args[@]}" | vp_watch_openvpn
+  status=${PIPESTATUS[0]}
+  vp_clear_credentials
+  vp_signal_change
+  return "$status"
+}
+
+# Run `sudo openvpn <args>`, feeding it the credentials when the profile has
+# any, and return OpenVPN's exit status.
+vp_run_openvpn() {
+  if [[ ${PROFILE[PASSWORD_MODE]} == none ]]; then
+    sudo openvpn "$@"
+    return
   fi
   # printf is a builtin: the secrets go straight into the pipe and never
   # appear in any process's argv. OpenVPN reads both lines from stdin.
   printf '%s\n%s\n' "$VP_CRED_USER" "$VP_CRED_PASS" |
-    sudo openvpn "${args[@]}" --auth-user-pass /dev/stdin | vp_watch_openvpn
-  st=("${PIPESTATUS[@]}")
-  vp_clear_credentials
-  vp_signal_change
+    sudo openvpn "$@" --auth-user-pass /dev/stdin
+  local st=("${PIPESTATUS[@]}")
   return "${st[1]}"
+}
+
+# Show the log of a daemonized OpenVPN until the tunnel is up (status 0) or
+# OpenVPN stops first (status 1). A tunnel still starting when the wait is
+# interrupted (Ctrl+C, or the window closing: SIGHUP/SIGTERM) is stopped
+# rather than left running unseen; the window closing sets VP_HANGUP=1.
+#   vp_follow_openvpn <log> <pidfile>
+vp_follow_openvpn() {
+  local log=$1 pidfile=$2 pid="" i status=1 fd tail_pid="" watch_pid="" signal=""
+  trap 'signal=INT' INT
+  trap 'signal=HUP' HUP
+  trap 'signal=TERM' TERM
+  # The daemon writes its pid just after it detaches. Keep polling after an
+  # interrupt, so the daemon can still be found and stopped.
+  for ((i = 0; i < 50; i++)); do
+    [[ -s $pidfile ]] && pid=$(<"$pidfile")
+    [[ $pid =~ ^[0-9]+$ ]] && break
+    pid=""
+    sleep 0.1
+  done
+  if [[ -z $pid ]]; then
+    trap - INT HUP TERM
+    [[ $signal == HUP || $signal == TERM ]] && VP_HANGUP=1
+    cat -- "$log" 2>/dev/null
+    vp_warn "OpenVPN did not report its process id"
+    return 1
+  fi
+  if [[ -z $signal ]]; then
+    # tail stops when OpenVPN exits (--pid), or when the watcher stops reading.
+    # The watcher runs in the background so a signal sent only to this
+    # script interrupts `wait` instead of waiting for the watcher to finish.
+    exec {fd}< <(exec tail -n +1 -f --pid="$pid" -- "$log" 2>/dev/null)
+    tail_pid=${!:-}
+    vp_watch_openvpn until-up <&"$fd" &
+    watch_pid=$!
+    while [[ -z $signal ]]; do
+      wait "$watch_pid"
+      status=$?
+      kill -0 "$watch_pid" 2>/dev/null || break
+    done
+    if [[ -n $signal ]]; then
+      kill "$watch_pid" 2>/dev/null
+      wait "$watch_pid"
+      status=$?
+    fi
+    exec {fd}<&-
+    [[ -n $tail_pid ]] && kill "$tail_pid" 2>/dev/null
+  fi
+  trap - INT HUP TERM
+  if ((status == 0)); then
+    VP_OPENVPN_DETACHED=1
+    return 0
+  fi
+  [[ $signal == HUP || $signal == TERM ]] && VP_HANGUP=1
+  if [[ -e $VP_PROC_DIR/$pid ]]; then
+    printf 'Stopping OpenVPN...\n' 2>/dev/null
+    vp_cmd_disconnect "pid:$pid" >/dev/null 2>&1 || true
+    if [[ -e $VP_PROC_DIR/$pid ]]; then
+      VP_OPENVPN_LEFT_RUNNING=1
+      vp_warn "OpenVPN (pid $pid) could not be stopped; stop it with Disconnect in the menu" 2>/dev/null
+    fi
+  fi
+  return 1
 }
 
 # True when `sudo openvpn` would ask for a password: no cached sudo
@@ -595,15 +723,25 @@ vp_sudo_needs_password() {
 }
 
 # Pass OpenVPN's log through to the terminal and signal the bar widget once
-# the tunnel is up.
+# the tunnel is up. With "until-up", stop at that point (status 0), and
+# return 1 if the log ends, Ctrl+C is pressed, or the window closes first.
+# Otherwise Ctrl+C is left to OpenVPN, whose shutdown messages are still shown.
+#   vp_watch_openvpn [until-up]
 vp_watch_openvpn() {
-  trap '' INT
-  local line
+  local until_up=${1:-} line
+  if [[ -n $until_up ]]; then
+    trap 'exit 1' INT HUP TERM
+  else
+    trap '' INT
+  fi
   while IFS= read -r line; do
     printf '%s\n' "$line"
-    [[ $line == *"Initialization Sequence Completed"* ]] && vp_signal_change
+    if [[ $line == *"Initialization Sequence Completed"* ]]; then
+      vp_signal_change
+      [[ -n $until_up ]] && return 0
+    fi
   done
-  return 0
+  [[ -z $until_up ]]
 }
 
 vp_connect_nm() {
@@ -639,8 +777,12 @@ vp_cmd_connect() {
     openvpn)
       vp_connect_openvpn
       status=$?
-      if ((status == 0)); then
+      if ((status == 0 && VP_OPENVPN_DETACHED)); then
+        vp_notify "Connected: $name"
+      elif ((status == 0)); then
         vp_notify "Disconnected: $name"
+      elif ((VP_OPENVPN_LEFT_RUNNING)); then
+        vp_notify "OpenVPN is still running but not connected: $name. Stop it with Disconnect in the menu."
       elif ((VP_OPENVPN_STARTED)); then
         vp_notify "OpenVPN exited ($status): $name"
       else
@@ -681,7 +823,9 @@ vp_cmd_disconnect() {
       [[ $pid =~ ^[0-9]+$ ]] || { vp_warn "bad pid: $pid"; return 1; }
       [[ -r $VP_PROC_DIR/$pid/comm ]] && comm=$(<"$VP_PROC_DIR/$pid/comm")
       [[ $comm == openvpn ]] || { vp_warn "process $pid is not openvpn"; return 1; }
-      sudo kill -TERM "$pid" || return 1
+      local -a sudo=(sudo)
+      ((VP_HANGUP)) && sudo+=(-n)
+      "${sudo[@]}" kill -TERM "$pid" || return 1
       # Give OpenVPN a moment to exit so the next status check is accurate.
       local i
       for ((i = 0; i < 50; i++)); do
@@ -714,10 +858,12 @@ vp_in_terminal() {
 }
 
 # Body run inside the terminal: connect, and keep the window open on failure.
+# An OpenVPN tunnel is detached once it is up, so the window closes then.
 vp_cmd_terminal_connect() {
+  VP_DETACH=1
   vp_cmd_connect "$@"
   local status=$?
-  if ((status != 0)); then
+  if ((status != 0 && !VP_HANGUP)); then
     read -r -p "Connection ended with status $status. Press Enter to close..." _ || true
   fi
   return "$status"
