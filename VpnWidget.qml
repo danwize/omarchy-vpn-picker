@@ -10,12 +10,17 @@ import qs.Ui
 // status as a notification, middle-click refreshes. The picker touches
 // $XDG_RUNTIME_DIR/omarchy-vpn-picker.changed when a connect or disconnect
 // finishes (or an OpenVPN tunnel comes up), and the widget refreshes then.
+// On load it runs `install.sh --plugin` once, which puts the
+// omarchy-vpn-picker command on PATH, creates ~/.config/vpn-picker, and
+// offers to install openvpn if it is missing.
 BarWidget {
   id: root
   moduleName: "io.github.danwize.vpn-picker"
 
   readonly property string script: decodeURIComponent(
     Qt.resolvedUrl("bin/omarchy-vpn-picker").toString().replace(/^file:\/\//, ""))
+  readonly property string installer: decodeURIComponent(
+    Qt.resolvedUrl("install.sh").toString().replace(/^file:\/\//, ""))
   readonly property int refreshSec: Math.max(2, Number(setting("refreshIntervalSec", 10)) || 10)
   readonly property bool hideWhenDisconnected: setting("hideWhenDisconnected", false) === true
 
@@ -63,6 +68,13 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: root.applyStatus(text)
     }
+  }
+
+  // First-run setup; idempotent, so it is safe on every shell start.
+  Process {
+    id: setupProc
+    command: [root.installer, "--plugin"]
+    running: true
   }
 
   Timer {

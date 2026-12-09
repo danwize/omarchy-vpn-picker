@@ -42,6 +42,7 @@ setup() {
   export HOME="$T/home"
   export XDG_CONFIG_HOME="$HOME/.config"
   export XDG_DATA_HOME="$HOME/.local/share"
+  export XDG_STATE_HOME="$HOME/.local/state"
   export VPN_PICKER_PROC_DIR="$T/proc"
   export STUB_LOG="$T/log"
   export VPN_PICKER_STATE_FILE="$T/state"
@@ -53,6 +54,8 @@ setup() {
 }
 
 teardown() {
+  # Some tests point PATH into $T; leave it pointing at the system.
+  export PATH="/usr/bin:/bin"
   rm -rf "$T"
 }
 
@@ -681,6 +684,118 @@ test_install_script() {
   [[ ! -e $desktop && ! -e $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "uninstall left files"
   [[ -f $XDG_CONFIG_HOME/vpn-picker/config ]] && ok || bad "uninstall must keep config"
   teardown
+}
+
+# PATH without openvpn or pacman (the real ones would be found in /usr/bin):
+# the stub dir, then links to everything else in /usr/bin.
+# Wait up to 3s for text in the stub log (install.sh starts terminals in the
+# background).
+wait_for_log() {
+  local _
+  for _ in $(seq 30); do
+    [[ $(log) == *"$1"* ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+path_without_openvpn() {
+  mkdir -p "$T/sys"
+  ln -s /usr/bin/* "$T/sys/" 2>/dev/null
+  rm -f "$T/sys/openvpn" "$T/sys/pacman" "$T/bin/openvpn"
+  export PATH="$T/bin:$T/sys"
+}
+
+test_install_plugin_mode() {
+  setup install_plugin
+  path_without_openvpn
+  stub pacman 'echo "pacman $*" >>"$STUB_LOG"'
+  stub omarchy-launch-floating-terminal-with-presentation 'printf "present:%s\n" "$*" >>"$STUB_LOG"'
+  "$ROOT/install.sh" --plugin </dev/null >/dev/null
+  assert_eq "$?" 0 "plugin setup exit"
+  local cmd=$HOME/.local/bin/omarchy-vpn-picker
+  [[ -L $cmd ]] && ok || bad "command is not a link"
+  assert_eq "$(readlink "$cmd")" "$ROOT/bin/omarchy-vpn-picker" "command links to the plugin copy"
+  [[ -f $XDG_CONFIG_HOME/vpn-picker/config ]] && ok || bad "config not created"
+  [[ -f $XDG_CONFIG_HOME/vpn-picker/profiles/example.conf.sample ]] && ok || bad "sample profile missing"
+  [[ -f $XDG_DATA_HOME/applications/omarchy-vpn-picker.desktop ]] && ok || bad "desktop entry missing"
+  wait_for_log "present:"
+  assert_contains "$(log)" "present:" "terminal opened for the openvpn install"
+  assert_contains "$(log)" "sudo pacman -S --needed openvpn" "pacman install offered"
+  # A second start (or a second screen's widget) does not ask again.
+  : >"$STUB_LOG"
+  "$ROOT/install.sh" --plugin </dev/null >/dev/null
+  sleep 0.2
+  assert_not_contains "$(log)" "present:" "openvpn install offered only once"
+  # doctor resolves by name and names the install command while openvpn is missing.
+  local out
+  out=$(PATH="$HOME/.local/bin:$PATH" omarchy-vpn-picker doctor)
+  assert_eq "$?" 1 "doctor fails while openvpn is missing"
+  assert_contains "$out" "missing: openvpn (install it: sudo pacman -S --needed openvpn)" "doctor says how to install openvpn"
+  assert_not_contains "$out" "(missing)" "config and vpn dirs exist"
+  # Once openvpn is installed, doctor passes.
+  stub openvpn 'exit 0'
+  out=$(PATH="$HOME/.local/bin:$PATH" omarchy-vpn-picker doctor)
+  assert_eq "$?" 0 "doctor passes after setup: $out"
+  assert_contains "$out" "ok:      openvpn" "doctor reports openvpn"
+  teardown
+}
+
+test_install_plugin_mode_without_pacman() {
+  setup install_plugin_no_pacman
+  path_without_openvpn
+  stub omarchy-launch-floating-terminal-with-presentation 'printf "present:%s\n" "$*" >>"$STUB_LOG"'
+  # A plain install's copy of the command is left in place.
+  mkdir -p "$HOME/.local/bin"
+  printf '#!/bin/sh\necho mine\n' >"$HOME/.local/bin/omarchy-vpn-picker"
+  "$ROOT/install.sh" --plugin </dev/null >/dev/null
+  assert_eq "$?" 0 "plugin setup exit"
+  [[ ! -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "existing command replaced"
+  sleep 0.2
+  assert_not_contains "$(log)" "present:" "no terminal without pacman"
+  assert_contains "$(log)" "notify:VPN Picker openvpn is not installed. Install it with your package manager" "missing openvpn reported"
+  local out
+  out=$("$PICKER" doctor)
+  assert_contains "$out" $'missing: openvpn\n' "no pacman hint without pacman"
+  teardown
+}
+
+test_install_standalone_openvpn_missing() {
+  setup install_standalone_no_openvpn
+  path_without_openvpn
+  stub pacman 'echo "pacman $*" >>"$STUB_LOG"'
+  stub omarchy-launch-floating-terminal-with-presentation 'printf "present:%s\n" "$*" >>"$STUB_LOG"'
+  local out
+  out=$("$ROOT/install.sh" </dev/null)
+  assert_eq "$?" 0 "install exit"
+  assert_contains "$out" "openvpn is not installed. Install it with: sudo pacman -S --needed openvpn" "install says how to get openvpn"
+  sleep 0.2
+  assert_not_contains "$(log)" "present:" "plain install opens no terminal"
+  assert_not_contains "$(log)" "pacman " "plain install without a terminal does not run pacman"
+  [[ -f $HOME/.local/bin/omarchy-vpn-picker && ! -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "plain install copies the command"
+  teardown
+}
+
+test_install_replaces_plugin_link() {
+  setup install_replaces_link
+  "$ROOT/install.sh" --plugin </dev/null >/dev/null
+  [[ -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "plugin link missing"
+  local before
+  before=$(cksum <"$ROOT/bin/omarchy-vpn-picker")
+  "$ROOT/install.sh" </dev/null >/dev/null
+  [[ -f $HOME/.local/bin/omarchy-vpn-picker && ! -L $HOME/.local/bin/omarchy-vpn-picker ]] && ok || bad "plain install replaces the link"
+  assert_eq "$(cksum <"$ROOT/bin/omarchy-vpn-picker")" "$before" "plugin copy not written through the link"
+  assert_eq "$(stat -c %a "$ROOT/bin/omarchy-vpn-picker")" "755" "plugin copy mode unchanged"
+  teardown
+}
+
+test_widget_runs_plugin_setup() {
+  CURRENT=widget_setup
+  local qml
+  qml=$(cat "$ROOT/VpnWidget.qml")
+  assert_contains "$qml" 'Qt.resolvedUrl("install.sh")' "widget finds install.sh in the plugin folder"
+  assert_contains "$qml" 'command: [root.installer, "--plugin"]' "widget runs plugin setup"
+  [[ -x $ROOT/install.sh ]] && ok || bad "install.sh must be executable"
 }
 
 test_manifest() {
