@@ -88,6 +88,8 @@ make_stubs() {
     esac
     exit 0 ;;
 esac
+[[ $1 == -n ]] && shift
+[[ ${SUDO_FAIL_KILL:-} == 1 && $1 == kill ]] && exit 1
 exec "$@"'
   # openvpn: record argv and whatever arrives on stdin when told to read it.
   # OPENVPN_UP=1 prints the "tunnel is up" line and records whether the
@@ -501,29 +503,43 @@ test_terminal_connect_ctrl_c_stops_tunnel() {
   teardown
 }
 
+# Starts a terminal connect whose tunnel never comes up, signals only the
+# picker (as a closing window does), and sets rc, dpid, and out.
+terminal_connect_signal() {
+  local sig=$1 pid
+  shift
+  out="$T/out" rc=0 dpid=""
+  : >"$STUB_LOG"
+  rm -f "$T/run/plain.ovpn.pid"
+  set -m
+  env "$@" OPENVPN_DAEMON=hang "$PICKER" __terminal-connect ovpn:plain.ovpn </dev/null >"$out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 50); do
+    [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
+    sleep 0.1
+  done
+  sleep 0.5
+  kill "-$sig" "$pid"
+  wait "$pid" || rc=$?
+}
+
 test_terminal_connect_window_closed_stops_tunnel() {
   setup terminal_hup
   export VPN_PICKER_PROC_DIR=/proc
   : >"$HOME/vpn/plain.ovpn"
-  local sig
-  for sig in HUP TERM; do
-    : >"$STUB_LOG"
-    local out="$T/out" pid rc=0 dpid=""
-    set -m
-    OPENVPN_DAEMON=hang "$PICKER" __terminal-connect ovpn:plain.ovpn </dev/null >"$out" 2>&1 &
-    pid=$!
-    set +m
-    for _ in $(seq 50); do
-      [[ -s $T/run/plain.ovpn.pid ]] && dpid=$(cat "$T/run/plain.ovpn.pid") && break
-      sleep 0.1
-    done
-    sleep 0.5
-    kill "-$sig" -- "-$pid"
-    wait "$pid" || rc=$?
-    assert_eq "$rc" 1 "window closed ($sig) before the tunnel is up fails the connect"
+  local sig out rc dpid
+  for sig in HUP TERM INT; do
+    terminal_connect_signal "$sig"
+    assert_eq "$rc" 1 "$sig to the picker alone before the tunnel is up fails the connect"
     [[ -n $dpid ]] && ! kill -0 "$dpid" 2>/dev/null && ok || bad "a tunnel still starting is stopped on $sig"
-    assert_not_contains "$(cat "$out")" "Press Enter" "no prompt after $sig"
+    assert_contains "$(cat "$out")" "Stopping OpenVPN" "stopping explained after $sig"
   done
+  terminal_connect_signal HUP SUDO_FAIL_KILL=1
+  assert_eq "$rc" 1 "window closed with a tunnel that cannot be stopped fails the connect"
+  [[ -n $dpid ]] && kill -0 "$dpid" 2>/dev/null && ok || bad "stub daemon still running when sudo kill fails"
+  assert_contains "$(log)" "notify:VPN Picker OpenVPN is still running but not connected: plain.ovpn" "tunnel left running is reported"
+  [[ -n $dpid ]] && kill "$dpid" 2>/dev/null
   teardown
 }
 

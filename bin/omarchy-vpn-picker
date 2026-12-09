@@ -38,6 +38,8 @@ VP_CONNECT_ERROR=""
 # Set when the connect terminal was closed (SIGHUP/SIGTERM) before the tunnel
 # came up, so nobody is left to answer a prompt.
 VP_HANGUP=0
+# Set when a tunnel that never came up could not be stopped.
+VP_OPENVPN_LEFT_RUNNING=0
 # Set in the terminal window the menu opens: OpenVPN then runs as a daemon
 # and the window closes once the tunnel is up.
 VP_DETACH=0
@@ -546,6 +548,7 @@ VP_AUTH_NOCACHE_WARNING="uses auth-nocache, but the picker sends credentials onc
 vp_connect_openvpn() {
   VP_OPENVPN_STARTED=0
   VP_OPENVPN_DETACHED=0
+  VP_OPENVPN_LEFT_RUNNING=0
   VP_CONNECT_ERROR=""
   local cfg=${PROFILE[CONFIG]}
   [[ -r $cfg ]] || {
@@ -649,7 +652,7 @@ vp_run_openvpn() {
 # rather than left running unseen; the window closing sets VP_HANGUP=1.
 #   vp_follow_openvpn <log> <pidfile>
 vp_follow_openvpn() {
-  local log=$1 pidfile=$2 pid="" i status=1 tail_pid="" signal=""
+  local log=$1 pidfile=$2 pid="" i status=1 fd tail_pid="" watch_pid="" signal=""
   trap 'signal=INT' INT
   trap 'signal=HUP' HUP
   trap 'signal=TERM' TERM
@@ -670,11 +673,22 @@ vp_follow_openvpn() {
   fi
   if [[ -z $signal ]]; then
     # tail stops when OpenVPN exits (--pid), or when the watcher stops reading.
-    local fd
+    # The watcher runs in the background so a signal sent only to this
+    # script interrupts `wait` instead of waiting for the watcher to finish.
     exec {fd}< <(exec tail -n +1 -f --pid="$pid" -- "$log" 2>/dev/null)
     tail_pid=${!:-}
-    (vp_watch_openvpn until-up) <&"$fd"
-    status=$?
+    vp_watch_openvpn until-up <&"$fd" &
+    watch_pid=$!
+    while [[ -z $signal ]]; do
+      wait "$watch_pid"
+      status=$?
+      kill -0 "$watch_pid" 2>/dev/null || break
+    done
+    if [[ -n $signal ]]; then
+      kill "$watch_pid" 2>/dev/null
+      wait "$watch_pid"
+      status=$?
+    fi
     exec {fd}<&-
     [[ -n $tail_pid ]] && kill "$tail_pid" 2>/dev/null
   fi
@@ -687,6 +701,10 @@ vp_follow_openvpn() {
   if [[ -e $VP_PROC_DIR/$pid ]]; then
     printf 'Stopping OpenVPN...\n' 2>/dev/null
     vp_cmd_disconnect "pid:$pid" >/dev/null 2>&1 || true
+    if [[ -e $VP_PROC_DIR/$pid ]]; then
+      VP_OPENVPN_LEFT_RUNNING=1
+      vp_warn "OpenVPN (pid $pid) could not be stopped; stop it with Disconnect in the menu" 2>/dev/null
+    fi
   fi
   return 1
 }
@@ -763,6 +781,8 @@ vp_cmd_connect() {
         vp_notify "Connected: $name"
       elif ((status == 0)); then
         vp_notify "Disconnected: $name"
+      elif ((VP_OPENVPN_LEFT_RUNNING)); then
+        vp_notify "OpenVPN is still running but not connected: $name. Stop it with Disconnect in the menu."
       elif ((VP_OPENVPN_STARTED)); then
         vp_notify "OpenVPN exited ($status): $name"
       else
@@ -803,7 +823,9 @@ vp_cmd_disconnect() {
       [[ $pid =~ ^[0-9]+$ ]] || { vp_warn "bad pid: $pid"; return 1; }
       [[ -r $VP_PROC_DIR/$pid/comm ]] && comm=$(<"$VP_PROC_DIR/$pid/comm")
       [[ $comm == openvpn ]] || { vp_warn "process $pid is not openvpn"; return 1; }
-      sudo kill -TERM "$pid" || return 1
+      local -a sudo=(sudo)
+      ((VP_HANGUP)) && sudo+=(-n)
+      "${sudo[@]}" kill -TERM "$pid" || return 1
       # Give OpenVPN a moment to exit so the next status check is accurate.
       local i
       for ((i = 0; i < 50; i++)); do
