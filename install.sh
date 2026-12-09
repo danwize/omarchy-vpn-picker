@@ -51,6 +51,12 @@ in_terminal() {
 ensure_openvpn() {
   local mode=$1
   command -v openvpn >/dev/null 2>&1 && return 0
+  if [[ $mode == plugin ]]; then
+    # Ask once (one widget per screen may run this at the same time, so the
+    # marker is created with noclobber); doctor keeps reporting it after that.
+    mkdir -p "$STATE_DIR"
+    (set -C && : >"$STATE_DIR/openvpn-install-offered") 2>/dev/null || return 0
+  fi
   if ! command -v pacman >/dev/null 2>&1; then
     echo "openvpn is not installed. Install it with your package manager to connect .ovpn configs."
     [[ $mode == plugin ]] && notify "openvpn is not installed. Install it with your package manager to connect .ovpn configs."
@@ -60,10 +66,6 @@ ensure_openvpn() {
     echo "Installing openvpn: ${OPENVPN_INSTALL[*]}"
     "${OPENVPN_INSTALL[@]}" || echo "openvpn was not installed. Install it later with: ${OPENVPN_INSTALL[*]}"
   elif [[ $mode == plugin ]]; then
-    # Ask once (one widget per screen may run this at the same time, so the
-    # marker is created with noclobber); doctor keeps reporting it after that.
-    mkdir -p "$STATE_DIR"
-    (set -C && : >"$STATE_DIR/openvpn-install-offered") 2>/dev/null || return 0
     in_terminal "echo 'VPN Picker needs openvpn to connect .ovpn configs.'; ${OPENVPN_INSTALL[*]}" ||
       notify "openvpn is not installed. Install it with: ${OPENVPN_INSTALL[*]}"
   else

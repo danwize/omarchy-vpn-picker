@@ -754,6 +754,9 @@ test_install_plugin_mode_without_pacman() {
   sleep 0.2
   assert_not_contains "$(log)" "present:" "no terminal without pacman"
   assert_contains "$(log)" "notify:VPN Picker openvpn is not installed. Install it with your package manager" "missing openvpn reported"
+  : >"$STUB_LOG"
+  "$ROOT/install.sh" --plugin </dev/null >/dev/null
+  assert_not_contains "$(log)" "notify:" "missing openvpn reported only once"
   local out
   out=$("$PICKER" doctor)
   assert_contains "$out" $'missing: openvpn\n' "no pacman hint without pacman"
