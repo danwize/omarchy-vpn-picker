@@ -286,6 +286,19 @@ test_global_config() {
   teardown
 }
 
+test_help_config_paths() {
+  setup help_config_paths
+  local out
+  export XDG_CONFIG_HOME="$HOME/custom settings"
+  out=$(picker --help)
+  assert_contains "$out" "Config: $XDG_CONFIG_HOME/vpn-picker/config and $XDG_CONFIG_HOME/vpn-picker/profiles/*.conf" "help uses XDG_CONFIG_HOME"
+
+  export VPN_PICKER_CONFIG_DIR="$HOME/work VPN"
+  out=$(picker -h)
+  assert_contains "$out" "Config: $VPN_PICKER_CONFIG_DIR/config and $VPN_PICKER_CONFIG_DIR/profiles/*.conf" "picker override takes precedence"
+  teardown
+}
+
 test_list_entries() {
   setup list_entries
   mkdir -p "$HOME/vpn/sub"
