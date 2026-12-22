@@ -1236,8 +1236,8 @@ Commands:
   doctor               Check dependencies and profiles
   version              Print the version
 
-Config: ~/.config/vpn-picker/config and ~/.config/vpn-picker/profiles/*.conf
 EOF
+  printf 'Config: %s and %s/*.conf\n' "$VP_CONFIG_FILE" "$VP_PROFILE_DIR"
 }
 
 vp_main() {
